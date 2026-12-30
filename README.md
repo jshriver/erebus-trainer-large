@@ -84,7 +84,13 @@ All hyper-parameters are compile-time constants in the `CONFIG` block at the top
 
 ## Position counts
 
-`POSITION_COUNTS` in `src/main.rs` maps each binpack filename (basename only) to its raw position count. This drives the global training plan and per-session budgets. Alternatively, place a `<file>.binpack.count` sidecar file (containing just the integer) next to each binpack.
+Any binpack can be trained; it doesn't need to be registered first. The session length comes from the file's raw position count, taken from the first of these that has it:
+
+1. a `<file>.binpack.count` sidecar file (containing just the integer) next to the binpack
+2. `POSITION_COUNTS` in `src/main.rs`, keyed by filename
+3. a count at startup: the chunk headers are walked, an evenly spaced sample of 256 chunks is decoded, and the total is estimated from that (exact for files of up to 256 chunks). A truncated or corrupt file is rejected here.
+
+`POSITION_COUNTS` also defines the global plan: its sum sets how many superbatches the LR and WDL schedules span. Don't add files to it in the middle of a run, since that shifts both schedules. Sessions can run past the end of the plan; those superbatches train at `LR_FINAL` and `WDL_END`.
 
 To cap a session manually:
 

@@ -25,6 +25,7 @@
 //!   cargo build --release --features cuda
 //!   ./erebus-trainer-large <data.binpack | data-dir> [more paths...]
 
+mod count;
 mod inputs;
 mod loader;
 
@@ -84,8 +85,12 @@ const OUT_DIR: &str = "checkpoints";
 const TOTAL_PASSES: f64 = 1.0;
 const PASS_FRACTION_PER_FILE: f64 = 1.0;
 
-/// Known raw position counts keyed by binpack basename.
-/// Sum = 218_849_949_380 over 41 files (from binpack_counter).
+/// The corpus the LR/WDL plan was laid out for: raw position counts keyed by
+/// binpack basename.  Sum = 218_849_949_380 over 41 files (from binpack_counter).
+///
+/// Any other binpack can be trained too, without being listed: its positions are
+/// counted at startup.  Don't add extra files here in the middle of a run: the sum
+/// sets the plan length, so that would shift the LR and WDL schedules.
 const POSITION_COUNTS: &[(&str, u64)] = &[
     ("test60-2021-11-nov-12tb7p.min-v2.relabel-BT4-tf13tune.binpack", 1_452_424_355),
     ("test60-2021-12-dec-12tb7p.min-v2.relabel-BT4-tf13tune.binpack", 1_363_206_227),
@@ -218,13 +223,19 @@ fn count_for(path: &str) -> u64 {
         return digits.parse().unwrap_or_else(|e| die(format!("{side}: no valid integer ({e})")));
     }
     let base = basename(path);
-    match POSITION_COUNTS.iter().find(|(name, _)| *name == base) {
-        Some((_, n)) => *n,
-        None => die(format!(
-            "no position count for '{base}': add it to POSITION_COUNTS in src/main.rs, \
-             or drop a '{side}' sidecar file next to it, or set EREBUS_LARGE_END_SB=N"
-        )),
+    if let Some((_, n)) = POSITION_COUNTS.iter().find(|(name, _)| *name == base) {
+        return *n;
     }
+
+    println!("🔎 '{base}' is not in the planned corpus: counting its positions ...");
+    let t0 = std::time::Instant::now();
+    let c = count::count_positions(path, DATA_THREADS).unwrap_or_else(|e| die(format!("{path}: {e}")));
+    let how = if c.is_exact() { "exact" } else { "estimated" };
+    println!(
+        "✅ {:.2}M positions ({how}, decoded {} of {} chunks in {:.1}s)",
+        c.positions as f64 / 1e6, c.sampled, c.chunks, t0.elapsed().as_secs_f64()
+    );
+    c.positions
 }
 
 fn corpus_positions() -> u64 {
@@ -349,15 +360,9 @@ fn main() {
         write_session(start_superbatch, n);
         println!("session {start_superbatch}..={n}  (EREBUS_LARGE_END_SB override; global end {global_end})");
         n
-    } else if start_superbatch > global_end {
-        nothing_to_do(format!(
-            "'{NET_ID}' completed its {TOTAL_PASSES}-pass plan ({global_end} superbatches). \
-             Raise TOTAL_PASSES and rebuild to train longer."
-        ))
     } else if let Some((began, stop)) =
         read_session().filter(|&(b, s)| start_superbatch >= b && start_superbatch <= s)
     {
-        let stop = stop.min(global_end);
         println!("session {began}..={stop} resumed at {start_superbatch}  (global end {global_end})");
         stop
     } else {
@@ -366,7 +371,7 @@ fn main() {
             / pos_per_superbatch as f64)
             .round() as usize)
             .clamp(1, MAX_SUPERBATCH);
-        let stop = (start_superbatch - 1 + budget).min(global_end);
+        let stop = start_superbatch - 1 + budget;
         write_session(start_superbatch, stop);
         println!(
             "session {start_superbatch}..={stop}  (+{budget} sb from {passed} positions in {} file(s); global end {global_end})",
@@ -374,6 +379,11 @@ fn main() {
         );
         stop
     };
+    if end_superbatch > global_end {
+        println!(
+            "🏁 superbatches past the plan end ({global_end}) train at the final LR ({LR_FINAL}) and WDL lambda ({WDL_END})"
+        );
+    }
 
     // ---- arch summary ----
     let pp_inputs = pp.num_inputs();
@@ -552,13 +562,14 @@ fn main() {
         }
         .boxed(),
         log_rate: 128,
+        track_grad_norms: false,
     };
 
     train(
         &mut optimiser,
         schedule,
         ReadMapLoader::new(data_loader, mapper, DATA_THREADS as u8),
-        |_, _, _| {},
+        |_, _| {},
         |optimiser, step| {
             let sb = step.superbatch();
             if sb.is_multiple_of(SAVE_RATE) || sb == step.final_superbatch() {
@@ -590,8 +601,9 @@ fn main() {
 
     if end_superbatch >= global_end {
         println!(
-            "done -- {TOTAL_PASSES}-pass plan complete at superbatch {global_end}.\n\
-             net: {OUT_DIR}/{NET_ID}-{global_end}/quantised.bin"
+            "done -- {TOTAL_PASSES}-pass plan complete (planned end {global_end}, now at {end_superbatch}).\n\
+             net: {OUT_DIR}/{NET_ID}-{end_superbatch}/quantised.bin\n\
+             pass another binpack to keep training at the final LR."
         );
     } else {
         println!("session done at {end_superbatch}/{global_end}. run the next binpack to continue.");
